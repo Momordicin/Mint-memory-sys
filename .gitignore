@@ -8,6 +8,7 @@ __pycache__/
 
 # Distribution / packaging
 .Python
+datasets/
 build/
 develop-eggs/
 dist/
@@ -156,6 +157,7 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+hpc/
 
 # Spyder project settings
 .spyderproject
@@ -166,6 +168,12 @@ venv.bak/
 
 # mkdocs documentation
 /site
+/docs
+
+# experimental files
+results/
+samples/
+*.ipynb
 
 # mypy
 .mypy_cache/
