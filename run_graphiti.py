@@ -2,7 +2,7 @@ import argparse
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from graphiti_core import Graphiti
@@ -45,6 +45,13 @@ EMBED_DIM = int(os.getenv("EMBED_DIM", "1024"))
 
 API_KEY = os.getenv("OPENAI_API_KEY", "EMPTY")
 MAX_COROUTINES = int(os.getenv("GRAPHITI_MAX_COROUTINES", "2"))
+
+# --user-facts-only 时传给 add_episode 的 custom_extraction_instructions（旧版 graphiti-core 可能没有该参数）
+USER_FACTS_ONLY = (
+    "Only extract facts about the user: their experiences, possessions, people they know, "
+    "events, dates, quantities and preferences. Do not extract the assistant's advice, "
+    "suggestions or general knowledge."
+)
 
 
 def parse_date(value):
@@ -110,29 +117,28 @@ def create_graphiti():
     )
 
 
-def create_search_config(top_k, bfs_depth):
+def create_search_config(top_k, bfs_depth, use_bfs, reranker):
+    edge_methods = [EdgeSearchMethod.bm25, EdgeSearchMethod.cosine_similarity]
+    node_methods = [NodeSearchMethod.bm25, NodeSearchMethod.cosine_similarity]
+
+    if use_bfs:
+        edge_methods.append(EdgeSearchMethod.bfs)
+        node_methods.append(NodeSearchMethod.bfs)
+
     return SearchConfig(
         edge_config=EdgeSearchConfig(
-            search_methods=[
-                EdgeSearchMethod.bm25,
-                EdgeSearchMethod.cosine_similarity,
-                EdgeSearchMethod.bfs,
-            ],
-            reranker=EdgeReranker.rrf,
+            search_methods=edge_methods,
+            reranker=EdgeReranker(reranker),
             bfs_max_depth=bfs_depth,
         ),
         node_config=NodeSearchConfig(
-            search_methods=[
-                NodeSearchMethod.bm25,
-                NodeSearchMethod.cosine_similarity,
-                NodeSearchMethod.bfs,
-            ],
-            reranker=NodeReranker.rrf,
+            search_methods=node_methods,
+            reranker=NodeReranker(reranker),
             bfs_max_depth=bfs_depth,
         ),
         episode_config=EpisodeSearchConfig(
             search_methods=[EpisodeSearchMethod.bm25],
-            reranker=EpisodeReranker.rrf,
+            reranker=EpisodeReranker(reranker),
         ),
         limit=top_k,
     )
@@ -201,7 +207,7 @@ def serialize_episode(episode, episode_to_session, rank=None, score=None):
     return result
 
 
-async def collect_candidates(graphiti, query, top_k, bfs_depth, episode_to_session):
+async def collect_candidates(graphiti, query, top_k, bfs_depth, episode_to_session, use_bfs):
     search_filter = SearchFilters()
     candidate_limit = top_k * 2
 
@@ -261,24 +267,27 @@ async def collect_candidates(graphiti, query, top_k, bfs_depth, episode_to_sessi
         for node in [*node_bm25, *node_cosine]
     ))
 
-    edge_bfs, node_bfs = await asyncio.gather(
-        edge_bfs_search(
-            graphiti.driver,
-            edge_origins,
-            bfs_depth,
-            search_filter,
-            None,
-            candidate_limit,
-        ),
-        node_bfs_search(
-            graphiti.driver,
-            node_origins,
-            search_filter,
-            bfs_depth,
-            None,
-            candidate_limit,
-        ),
-    )
+    edge_bfs, node_bfs = [], []
+
+    if use_bfs:
+        edge_bfs, node_bfs = await asyncio.gather(
+            edge_bfs_search(
+                graphiti.driver,
+                edge_origins,
+                bfs_depth,
+                search_filter,
+                None,
+                candidate_limit,
+            ),
+            node_bfs_search(
+                graphiti.driver,
+                node_origins,
+                search_filter,
+                bfs_depth,
+                None,
+                candidate_limit,
+            ),
+        )
 
     trace = {
         "edges": {
@@ -400,10 +409,8 @@ async def reconstruct_paths(
     ]
 
 
-async def ingest_item(graphiti, item):
-    episode_to_session = {}
-
-    sessions = sorted(
+def sorted_sessions(item):
+    return sorted(
         zip(
             item["haystack_session_ids"],
             item["haystack_dates"],
@@ -412,7 +419,47 @@ async def ingest_item(graphiti, item):
         key=lambda x: parse_date(x[1]),
     )
 
-    for session_id, session_date, session in sessions:
+
+async def ingest_turns(graphiti, item, assistant_chars, ctx_turns, user_facts_only):
+    episode_to_session = {}
+    extra = {"custom_extraction_instructions": USER_FACTS_ONLY} if user_facts_only else {}
+
+    for session_id, session_date, session in sorted_sessions(item):
+        base_time = parse_date(session_date)
+        previous = []
+        turn = 0
+
+        for i, message in enumerate(session):
+            if message["role"] != "user":
+                continue
+
+            body = f'user: {message["content"]}'
+            reply = session[i + 1] if i + 1 < len(session) else None
+
+            if reply is not None and reply["role"] == "assistant" and assistant_chars > 0:
+                body += f'\nassistant: {reply["content"][:assistant_chars]}'
+
+            result = await graphiti.add_episode(
+                name=f"{session_id}#{turn}",
+                episode_body=body,
+                source=EpisodeType.message,
+                source_description="LongMemEval conversation turn",
+                reference_time=base_time + timedelta(seconds=turn),
+                previous_episode_uuids=previous[-ctx_turns:] if ctx_turns > 0 else [],
+                **extra,
+            )
+
+            episode_to_session[result.episode.uuid] = session_id
+            previous.append(result.episode.uuid)
+            turn += 1
+
+    return episode_to_session
+
+
+async def ingest_item(graphiti, item):
+    episode_to_session = {}
+
+    for session_id, session_date, session in sorted_sessions(item):
         result = await graphiti.add_episode(
             name=session_id,
             episode_body=session_to_text(session),
@@ -426,10 +473,22 @@ async def ingest_item(graphiti, item):
     return episode_to_session
 
 
-async def run_item(graphiti, item, top_k, bfs_depth, path_limit):
+async def run_item(graphiti, item, args):
+    top_k, bfs_depth, path_limit = args.top_k, args.bfs_depth, args.path_limit
+    use_bfs = not args.no_bfs
+
     await clear_data(graphiti.driver)
 
-    episode_to_session = await ingest_item(graphiti, item)
+    if args.ingest == "turn":
+        episode_to_session = await ingest_turns(
+            graphiti,
+            item,
+            args.assistant_chars,
+            args.ctx_turns,
+            args.user_facts_only,
+        )
+    else:
+        episode_to_session = await ingest_item(graphiti, item)
 
     trace, bfs_edges, bfs_nodes = await collect_candidates(
         graphiti,
@@ -437,11 +496,12 @@ async def run_item(graphiti, item, top_k, bfs_depth, path_limit):
         top_k,
         bfs_depth,
         episode_to_session,
+        use_bfs,
     )
 
     results = await graphiti.search_(
         query=item["question"],
-        config=create_search_config(top_k, bfs_depth),
+        config=create_search_config(top_k, bfs_depth, use_bfs, args.reranker),
     )
 
     final_edges = [
@@ -507,6 +567,15 @@ async def run_item(graphiti, item, top_k, bfs_depth, path_limit):
         "embedding_model": EMBED_MODEL,
         "top_k": top_k,
         "bfs_depth": bfs_depth,
+        "run_config": {
+            "ingest": args.ingest,
+            "assistant_chars": args.assistant_chars if args.ingest == "turn" else None,
+            "ctx_turns": args.ctx_turns if args.ingest == "turn" else None,
+            "user_facts_only": args.user_facts_only if args.ingest == "turn" else None,
+            "bfs": use_bfs,
+            "reranker": args.reranker,
+            "n_episodes": len(episode_to_session),
+        },
         "retrieval": {
             "final_topk_edges": final_edges,
             "final_topk_nodes": final_nodes,
@@ -587,13 +656,7 @@ async def main(args):
             print(f"[{i}/{len(samples)}] {qid}")
 
             try:
-                result = await run_item(
-                    graphiti,
-                    item,
-                    args.top_k,
-                    args.bfs_depth,
-                    args.path_limit,
-                )
+                result = await run_item(graphiti, item, args)
             except Exception as e:
                 result = {
                     "question_id": qid,
@@ -620,5 +683,17 @@ if __name__ == "__main__":
     parser.add_argument("--path-limit", type=int, default=50)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--ingest", choices=["session", "turn"], default="session",
+                        help="session: 整段会话一次写入（原做法）；turn: 每轮用户发言单独写入")
+    parser.add_argument("--assistant-chars", type=int, default=300,
+                        help="turn 模式下附带的助手回复截断长度，0 表示不附带")
+    parser.add_argument("--ctx-turns", type=int, default=4,
+                        help="turn 模式下作为上文的同会话前几轮，0 表示不带上文")
+    parser.add_argument("--user-facts-only", action="store_true",
+                        help="turn 模式下传 custom_extraction_instructions，只抽取用户事实")
+    parser.add_argument("--no-bfs", action="store_true",
+                        help="检索时去掉 BFS")
+    parser.add_argument("--reranker", choices=["reciprocal_rank_fusion", "cross_encoder"],
+                        default="reciprocal_rank_fusion")
 
     asyncio.run(main(parser.parse_args()))
