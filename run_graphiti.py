@@ -1,30 +1,33 @@
 import argparse
+import re
+import sys
+from types import SimpleNamespace
 import asyncio
 import json
 import os
+import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from pathlib import Path
 
+# Graphiti 默认开启匿名遥测，创建实例时向 PostHog 发送环境与组件类型；按 README "How to Disable Telemetry" 关闭
+os.environ["GRAPHITI_TELEMETRY_ENABLED"] = "false"
+
+from openai import AsyncOpenAI
+from pydantic import ValidationError
 from graphiti_core import Graphiti
 from graphiti_core.nodes import EpisodeType
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
-from graphiti_core.search.search_config import (
-    SearchConfig,
-    EdgeSearchConfig,
-    EdgeSearchMethod,
-    EdgeReranker,
-    NodeSearchConfig,
-    NodeSearchMethod,
-    NodeReranker,
-    EpisodeSearchConfig,
-    EpisodeSearchMethod,
-    EpisodeReranker,
-)
+from graphiti_core.search.search_config import DEFAULT_SEARCH_LIMIT
 from graphiti_core.search.search_filters import SearchFilters
+from graphiti_core.search.search_helpers import search_results_to_context_string
 from graphiti_core.search.search_utils import (
+    DEFAULT_MIN_SCORE,
+    MAX_SEARCH_DEPTH,
     edge_fulltext_search,
     edge_similarity_search,
     edge_bfs_search,
@@ -34,6 +37,25 @@ from graphiti_core.search.search_utils import (
     episode_fulltext_search,
 )
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data
+from graphiti_core.utils.maintenance import community_operations
+
+from llm_backend import (
+    LLM_BACKEND,
+    LLM_TIMEOUT,
+    THINKING_BUDGET,
+    WRITE_THINKING,
+    append_jsonl,
+    diff_records,
+    make_http_client,
+    request_counts,
+    trace_context,
+    run_log,
+    setup_run_log,
+    take_log_records,
+    thinking_off_params,
+    trace_to,
+    write_params,
+)
 
 
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen3.8-27b")
@@ -44,7 +66,12 @@ EMBED_API_BASE = os.getenv("EMBED_API_BASE", "http://127.0.0.1:8001/v1")
 EMBED_DIM = int(os.getenv("EMBED_DIM", "1024"))
 
 API_KEY = os.getenv("OPENAI_API_KEY", "EMPTY")
-MAX_COROUTINES = int(os.getenv("GRAPHITI_MAX_COROUTINES", "2"))
+# 向量服务单独的 key，LLM 换成在线服务时不把它的 key 发给向量服务
+EMBED_API_KEY = os.getenv("EMBED_API_KEY", "EMPTY")
+# 不设时用 Graphiti 自己的默认并发
+MAX_COROUTINES = int(os.environ["GRAPHITI_MAX_COROUTINES"]) if os.getenv("GRAPHITI_MAX_COROUTINES") else None
+# OpenAIGenericClient 文档：DeepSeek 不支持 json_schema，用 json_object
+STRUCTURED_OUTPUT_MODE = "json_object" if LLM_BACKEND == "deepseek" else "json_schema"
 
 # --user-facts-only 时传给 add_episode 的 custom_extraction_instructions（旧版 graphiti-core 可能没有该参数）
 USER_FACTS_ONLY = (
@@ -52,6 +79,55 @@ USER_FACTS_ONLY = (
     "events, dates, quantities and preferences. Do not extract the assistant's advice, "
     "suggestions or general knowledge."
 )
+
+
+# graphiti-core 0.32.1 的 label_propagation 是没有上限的 while True，两节点互换社区时永不收敛，build_communities 卡死；
+# 照搬未合并的 getzep/graphiti PR #1356：迭代上限 len(projection) * 10 + 10，其余规则不变
+def bounded_label_propagation(projection):
+    community_map = {uuid: i for i, uuid in enumerate(projection.keys())}
+    max_iterations = len(projection) * 10 + 10
+
+    for _ in range(max_iterations):
+        no_change = True
+        new_community_map = {}
+
+        for uuid, neighbors in projection.items():
+            curr_community = community_map[uuid]
+
+            community_candidates = defaultdict(int)
+            for neighbor in neighbors:
+                community_candidates[community_map[neighbor.node_uuid]] += neighbor.edge_count
+            community_lst = [
+                (count, community) for community, count in community_candidates.items()
+            ]
+
+            community_lst.sort(reverse=True)
+            candidate_rank, community_candidate = community_lst[0] if community_lst else (0, -1)
+            if community_candidate != -1 and candidate_rank > 1:
+                new_community = community_candidate
+            else:
+                new_community = max(community_candidate, curr_community)
+
+            new_community_map[uuid] = new_community
+
+            if new_community != curr_community:
+                no_change = False
+
+        community_map = new_community_map
+
+        if no_change:
+            break
+    else:
+        run_log.warning("label_propagation stopped at the %d-iteration cap without converging", max_iterations)
+
+    community_cluster_map = defaultdict(list)
+    for uuid, community in community_map.items():
+        community_cluster_map[community].append(uuid)
+
+    return list(community_cluster_map.values())
+
+
+community_operations.label_propagation = bounded_label_propagation
 
 
 def parse_date(value):
@@ -79,6 +155,52 @@ def session_to_text(session):
     )
 
 
+# 回复不合格时同一请求最多重发几次；json_object 模式下 schema 写在提示词里，模型偶尔照抄 schema 结构作答
+FORMAT_RETRIES = int(os.getenv("GRAPHITI_FORMAT_RETRIES", "3"))
+SCHEMA_KEYWORDS = {"properties", "title", "type", "description", "required", "$defs", "items", "anyOf"}
+
+
+def format_problem(result, response_model):
+    if response_model is None or not isinstance(result, dict):
+        return None
+
+    echoed = (set(result) & SCHEMA_KEYWORDS) - set(response_model.model_fields)
+
+    if echoed:
+        return f"schema keywords at top level: {sorted(echoed)}"
+
+    try:
+        response_model.model_validate(result)
+    except ValidationError as e:
+        return f"{e.error_count()} validation errors: {e.errors()[0]['msg']} at {e.errors()[0]['loc']}"
+
+    return None
+
+
+class PromptLabeledClient(OpenAIGenericClient):
+    # 给请求记录打上 Graphiti 的 prompt 名；回复不符合 response_model 时用原消息重发，重试用完仍把最后的回复交给 Graphiti
+    async def generate_response(self, messages, response_model=None, *args, **kwargs):
+        prompt = kwargs.get("prompt_name")
+
+        for attempt in range(FORMAT_RETRIES + 1):
+            fields = {"prompt": prompt, **({"format_retry": attempt} if attempt else {})}
+
+            with trace_context(**fields):
+                # 父类会改写传入的消息（追加 schema 与语言说明），每次发送原消息的副本
+                result = await super().generate_response(
+                    [m.model_copy() for m in messages], response_model, *args, **kwargs
+                )
+
+            problem = format_problem(result, response_model)
+
+            if problem is None:
+                return result
+
+            run_log.warning("%s reply rejected (attempt %d/%d): %s", prompt, attempt + 1, FORMAT_RETRIES + 1, problem)
+
+        return result
+
+
 def create_graphiti():
     llm_config = LLMConfig(
         api_key=API_KEY,
@@ -87,22 +209,42 @@ def create_graphiti():
         base_url=LLM_API_BASE,
     )
 
-    llm_client = OpenAIGenericClient(
+    openai_client = AsyncOpenAI(
+        api_key=API_KEY,
+        base_url=LLM_API_BASE,
+        timeout=LLM_TIMEOUT,
+        http_client=make_http_client(write_params()),
+    )
+
+    llm_client = PromptLabeledClient(
         config=llm_config,
-        structured_output_mode="json_schema",
+        client=openai_client,
+        structured_output_mode=STRUCTURED_OUTPUT_MODE,
     )
 
     embedder = OpenAIEmbedder(
         config=OpenAIEmbedderConfig(
-            api_key=API_KEY,
+            api_key=EMBED_API_KEY,
             embedding_model=EMBED_MODEL,
             embedding_dim=EMBED_DIM,
             base_url=EMBED_API_BASE,
-        )
+        ),
+        client=AsyncOpenAI(
+            api_key=EMBED_API_KEY,
+            base_url=EMBED_API_BASE,
+            timeout=LLM_TIMEOUT,
+            http_client=make_http_client(),
+        ),
     )
 
+    # 官方排序器只读第一个输出 token 的概率，源码注明要用不思考的模型；排序请求单独关闭思考
     cross_encoder = OpenAIRerankerClient(
-        client=llm_client,
+        client=AsyncOpenAI(
+            api_key=API_KEY,
+            base_url=LLM_API_BASE,
+            timeout=LLM_TIMEOUT,
+            http_client=make_http_client(thinking_off_params()),
+        ),
         config=llm_config,
     )
 
@@ -114,33 +256,6 @@ def create_graphiti():
         embedder=embedder,
         cross_encoder=cross_encoder,
         max_coroutines=MAX_COROUTINES,
-    )
-
-
-def create_search_config(top_k, bfs_depth, use_bfs, reranker):
-    edge_methods = [EdgeSearchMethod.bm25, EdgeSearchMethod.cosine_similarity]
-    node_methods = [NodeSearchMethod.bm25, NodeSearchMethod.cosine_similarity]
-
-    if use_bfs:
-        edge_methods.append(EdgeSearchMethod.bfs)
-        node_methods.append(NodeSearchMethod.bfs)
-
-    return SearchConfig(
-        edge_config=EdgeSearchConfig(
-            search_methods=edge_methods,
-            reranker=EdgeReranker(reranker),
-            bfs_max_depth=bfs_depth,
-        ),
-        node_config=NodeSearchConfig(
-            search_methods=node_methods,
-            reranker=NodeReranker(reranker),
-            bfs_max_depth=bfs_depth,
-        ),
-        episode_config=EpisodeSearchConfig(
-            search_methods=[EpisodeSearchMethod.bm25],
-            reranker=EpisodeReranker(reranker),
-        ),
-        limit=top_k,
     )
 
 
@@ -231,7 +346,7 @@ async def collect_candidates(graphiti, query, top_k, bfs_depth, episode_to_sessi
             search_filter,
             None,
             candidate_limit,
-            0,
+            DEFAULT_MIN_SCORE,
         ),
         node_fulltext_search(
             graphiti.driver,
@@ -246,7 +361,7 @@ async def collect_candidates(graphiti, query, top_k, bfs_depth, episode_to_sessi
             search_filter,
             None,
             candidate_limit,
-            0,
+            DEFAULT_MIN_SCORE,
         ),
         episode_fulltext_search(
             graphiti.driver,
@@ -409,6 +524,190 @@ async def reconstruct_paths(
     ]
 
 
+SNAPSHOT_NODES = """
+MATCH (n:Entity)
+RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, n.summary AS summary
+"""
+
+SNAPSHOT_EDGES = """
+MATCH (s:Entity)-[e:RELATES_TO]->(t:Entity)
+RETURN
+    e.uuid AS uuid,
+    s.uuid AS source_uuid,
+    s.name AS source_name,
+    t.uuid AS target_uuid,
+    t.name AS target_name,
+    e.name AS name,
+    e.fact AS fact,
+    e.episodes AS episodes,
+    toString(e.valid_at) AS valid_at,
+    toString(e.invalid_at) AS invalid_at,
+    toString(e.expired_at) AS expired_at
+"""
+
+
+async def snapshot_graph(graphiti):
+    nodes, _, _ = await graphiti.driver.execute_query(SNAPSHOT_NODES, routing_="r")
+    edges, _, _ = await graphiti.driver.execute_query(SNAPSHOT_EDGES, routing_="r")
+
+    return (
+        {row["uuid"]: dict(row) for row in nodes},
+        {row["uuid"]: dict(row) for row in edges},
+    )
+
+
+NEO4J_MISSING = re.compile(r"The (property|label|relationship type) `([^`]+)` does not exist")
+SCHEMA_PROCEDURES = {
+    "property": "db.propertyKeys",
+    "label": "db.labels",
+    "relationship type": "db.relationshipTypes",
+}
+
+
+COMMUNITY_STEP = "build_communities"
+
+
+class DeadlineReached(Exception):
+    pass
+
+
+async def annotate_framework_log(graphiti, records, graph_empty_before):
+    # Neo4j 的"不存在"提示分两类：本步结束时已存在 = 查询时图里还没建出来（not_built_yet）；
+    # 本步结束时仍不存在 = 图建起来以后确实找不到（missing_after_step）
+    wanted = set()
+
+    for record in records:
+        match = NEO4J_MISSING.search(record["message"]) if record["logger"] == "neo4j.notifications" else None
+
+        if match:
+            record["neo4j_missing"] = {"kind": match.group(1), "name": match.group(2)}
+            wanted.add(match.group(1))
+
+    existing = {}
+
+    for kind in wanted:
+        rows, _, _ = await graphiti.driver.execute_query(f"CALL {SCHEMA_PROCEDURES[kind]}()", routing_="r")
+        existing[kind] = {value for row in rows for value in dict(row).values()}
+
+    for record in records:
+        info = record.get("neo4j_missing")
+
+        if info:
+            info["exists_after_step"] = info["name"] in existing[info["kind"]]
+            info["graph_empty_before_step"] = graph_empty_before
+            info["class"] = "not_built_yet" if info["exists_after_step"] else "missing_after_step"
+
+    return records
+
+
+def read_growth(path):
+    if not path.exists():
+        return []
+
+    with path.open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+async def reconcile_episodes(graphiti, done):
+    # 续跑前核对 Neo4j 与 growth：作业在一个 episode 写入后、记录前被杀时，图里会多出该 episode
+    rows, _, _ = await graphiti.driver.execute_query(
+        "MATCH (e:Episodic) RETURN e.uuid AS uuid, e.name AS name", routing_="r"
+    )
+    in_db = {row["uuid"]: row["name"] for row in rows}
+    recorded = {g["episode_uuid"] for g in done.values()}
+    missing = recorded - set(in_db)
+
+    if missing:
+        raise RuntimeError(f"{len(missing)} episodes in growth are not in Neo4j; cannot resume")
+
+    for uuid, name in in_db.items():
+        if uuid not in recorded:
+            run_log.warning("removing episode %s (%s): in Neo4j without a growth record", name, uuid)
+            await graphiti.remove_episode(uuid)
+
+
+async def add_traced_episode(graphiti, growth, session_id, **episode_args):
+    done = growth["done"].get(episode_args["name"])
+
+    if done is not None:
+        return SimpleNamespace(episode=SimpleNamespace(uuid=done["episode_uuid"]))
+
+    deadline = growth["deadline"]
+
+    if deadline and time.time() + 1.2 * growth["max_elapsed"] > deadline:
+        raise DeadlineReached(f"stopped before {episode_args['name']} (step {growth['step'] + 1})")
+
+    nodes_before, edges_before = await snapshot_graph(graphiti)
+    counts_before = request_counts()
+    start = time.time()
+
+    with trace_context(phase="ingest", episode=episode_args["name"], session_id=session_id):
+        result = await graphiti.add_episode(**episode_args)
+
+    elapsed = time.time() - start
+    nodes_after, edges_after = await snapshot_graph(graphiti)
+    counts_after = request_counts()
+
+    growth["step"] += 1
+    append_jsonl(growth["path"], {
+        "step": growth["step"],
+        "episode": episode_args["name"],
+        "episode_uuid": result.episode.uuid,
+        "session_id": session_id,
+        "reference_time": episode_args["reference_time"].isoformat(),
+        "body_chars": len(episode_args["episode_body"]),
+        "previous_episode_uuids": episode_args.get("previous_episode_uuids"),
+        "elapsed_s": round(elapsed, 2),
+        "requests": {k: counts_after[k] - counts_before[k] for k in counts_after},
+        "returned": {
+            "nodes": [[node.uuid, node.name] for node in result.nodes],
+            "edges": [edge.uuid for edge in result.edges],
+        },
+        "graph_size": {"nodes": len(nodes_after), "edges": len(edges_after)},
+        "nodes": diff_records(nodes_before, nodes_after),
+        "edges": diff_records(edges_before, edges_after),
+        "framework_log": await annotate_framework_log(graphiti, take_log_records(), not nodes_before),
+    })
+    growth["max_elapsed"] = max(growth["max_elapsed"], elapsed)
+
+    return result
+
+
+SNAPSHOT_COMMUNITIES = """
+MATCH (c:Community)
+OPTIONAL MATCH (c)-[:HAS_MEMBER]->(m:Entity)
+RETURN c.uuid AS uuid, c.name AS name, c.summary AS summary, collect(m.name) AS members
+"""
+
+
+async def build_traced_communities(graphiti, growth):
+    # 官方流程：全部 episode 写入后调用 build_communities()（README: "Call build_communities after the ingestion"）
+    if COMMUNITY_STEP in growth["done"]:
+        return
+
+    counts_before = request_counts()
+    start = time.time()
+
+    with trace_context(phase="communities", episode=COMMUNITY_STEP):
+        await graphiti.build_communities()
+
+    elapsed = time.time() - start
+    counts_after = request_counts()
+    rows, _, _ = await graphiti.driver.execute_query(SNAPSHOT_COMMUNITIES, routing_="r")
+    nodes_after, edges_after = await snapshot_graph(graphiti)
+
+    growth["step"] += 1
+    append_jsonl(growth["path"], {
+        "step": growth["step"],
+        "episode": COMMUNITY_STEP,
+        "elapsed_s": round(elapsed, 2),
+        "requests": {k: counts_after[k] - counts_before[k] for k in counts_after},
+        "graph_size": {"nodes": len(nodes_after), "edges": len(edges_after), "communities": len(rows)},
+        "communities": [dict(row) for row in rows],
+        "framework_log": take_log_records(),
+    })
+
+
 def sorted_sessions(item):
     return sorted(
         zip(
@@ -420,7 +719,7 @@ def sorted_sessions(item):
     )
 
 
-async def ingest_turns(graphiti, item, assistant_chars, ctx_turns, user_facts_only):
+async def ingest_turns(graphiti, growth, item, assistant_chars, ctx_turns, user_facts_only):
     episode_to_session = {}
     extra = {"custom_extraction_instructions": USER_FACTS_ONLY} if user_facts_only else {}
 
@@ -439,7 +738,10 @@ async def ingest_turns(graphiti, item, assistant_chars, ctx_turns, user_facts_on
             if reply is not None and reply["role"] == "assistant" and assistant_chars > 0:
                 body += f'\nassistant: {reply["content"][:assistant_chars]}'
 
-            result = await graphiti.add_episode(
+            result = await add_traced_episode(
+                graphiti,
+                growth,
+                session_id,
                 name=f"{session_id}#{turn}",
                 episode_body=body,
                 source=EpisodeType.message,
@@ -456,11 +758,14 @@ async def ingest_turns(graphiti, item, assistant_chars, ctx_turns, user_facts_on
     return episode_to_session
 
 
-async def ingest_item(graphiti, item):
+async def ingest_item(graphiti, growth, item):
     episode_to_session = {}
 
     for session_id, session_date, session in sorted_sessions(item):
-        result = await graphiti.add_episode(
+        result = await add_traced_episode(
+            graphiti,
+            growth,
+            session_id,
             name=session_id,
             episode_body=session_to_text(session),
             source=EpisodeType.message,
@@ -473,22 +778,80 @@ async def ingest_item(graphiti, item):
     return episode_to_session
 
 
-async def run_item(graphiti, item, args):
-    top_k, bfs_depth, path_limit = args.top_k, args.bfs_depth, args.path_limit
-    use_bfs = not args.no_bfs
+async def run_item(graphiti, item, args, output):
+    qid = item["question_id"]
 
-    await clear_data(graphiti.driver)
+    llm_trace_path = trace_file(output, qid, "llm")
+    growth_path = trace_file(output, qid, "growth")
+    previous = read_growth(growth_path) if args.resume else []
+
+    if previous:
+        # 接着上一个作业写同一题：图保留在 Neo4j 里，跳过 growth 已记录的 episode
+        if [g["step"] for g in previous] != list(range(1, len(previous) + 1)):
+            raise RuntimeError(f"growth steps of {qid} are not contiguous; cannot resume")
+
+        done = {g["episode"]: g for g in previous}
+        await reconcile_episodes(graphiti, {k: g for k, g in done.items() if k != COMMUNITY_STEP})
+        trace_to(llm_trace_path, append=True)
+        run_log.info("resume %s after step %d", qid, len(previous))
+    else:
+        done = {}
+        await clear_data(graphiti.driver)
+        trace_to(llm_trace_path)
+        growth_path.parent.mkdir(parents=True, exist_ok=True)
+        growth_path.write_text("", encoding="utf-8")
+
+    take_log_records()
+    growth = {
+        "path": growth_path,
+        "step": len(previous),
+        "done": done,
+        "deadline": args.deadline_epoch,
+        "max_elapsed": max((g["elapsed_s"] for g in previous), default=0),
+    }
 
     if args.ingest == "turn":
         episode_to_session = await ingest_turns(
             graphiti,
+            growth,
             item,
             args.assistant_chars,
             args.ctx_turns,
             args.user_facts_only,
         )
     else:
-        episode_to_session = await ingest_item(graphiti, item)
+        episode_to_session = await ingest_item(graphiti, growth, item)
+
+    await build_traced_communities(graphiti, growth)
+    all_growth = read_growth(growth_path)
+    ingest_seconds = sum(g["elapsed_s"] for g in all_growth)
+    ingest_requests = {
+        k: sum(g["requests"][k] for g in all_growth) for k in ("chat", "embeddings")
+    }
+    requests_before_retrieval = request_counts()
+    final_nodes_map, final_edges_map = await snapshot_graph(graphiti)
+    retrieval_start = time.time()
+
+    with trace_context(phase="retrieval"):
+        return await retrieve_item(
+            graphiti, item, args, episode_to_session,
+            {
+                "ingest_seconds": round(ingest_seconds, 1),
+                "ingest_requests": ingest_requests,
+                "requests_before_retrieval": requests_before_retrieval,
+                "retrieval_start": retrieval_start,
+                "trace_files": {"llm": str(llm_trace_path), "growth": str(growth["path"])},
+                "final_graph": {
+                    "nodes": list(final_nodes_map.values()),
+                    "edges": list(final_edges_map.values()),
+                },
+            },
+        )
+
+
+async def retrieve_item(graphiti, item, args, episode_to_session, ingest_info):
+    # 检索用 search_() 的默认配置 COMBINED_HYBRID_SEARCH_CROSS_ENCODER；候选追踪按它的默认条数与深度记录各路结果
+    top_k, bfs_depth, path_limit = DEFAULT_SEARCH_LIMIT, MAX_SEARCH_DEPTH, args.path_limit
 
     trace, bfs_edges, bfs_nodes = await collect_candidates(
         graphiti,
@@ -496,13 +859,11 @@ async def run_item(graphiti, item, args):
         top_k,
         bfs_depth,
         episode_to_session,
-        use_bfs,
+        True,
     )
 
-    results = await graphiti.search_(
-        query=item["question"],
-        config=create_search_config(top_k, bfs_depth, use_bfs, args.reranker),
-    )
+    results = await graphiti.search_(query=item["question"])
+    context = search_results_to_context_string(results)
 
     final_edges = [
         serialize_edge(
@@ -572,23 +933,53 @@ async def run_item(graphiti, item, args):
             "assistant_chars": args.assistant_chars if args.ingest == "turn" else None,
             "ctx_turns": args.ctx_turns if args.ingest == "turn" else None,
             "user_facts_only": args.user_facts_only if args.ingest == "turn" else None,
-            "bfs": use_bfs,
-            "reranker": args.reranker,
+            "search_config": "COMBINED_HYBRID_SEARCH_CROSS_ENCODER (search_ default)",
+            "context_builder": "search_results_to_context_string",
+            "communities": "build_communities() after ingestion; label_propagation capped per getzep/graphiti PR #1356",
             "n_episodes": len(episode_to_session),
+            "llm_backend": LLM_BACKEND,
+            "structured_output_mode": STRUCTURED_OUTPUT_MODE,
+            "format_retries": FORMAT_RETRIES,
+            "max_coroutines": graphiti.max_coroutines,
+            "write_thinking": WRITE_THINKING,
+            "thinking_budget": THINKING_BUDGET,
+            "llm_max_tokens": graphiti.llm_client.max_tokens,
+            "max_tokens_added_for_thinking": THINKING_BUDGET,
+            "llm_temperature": graphiti.llm_client.temperature,
+            "graphiti_core_version": version("graphiti-core"),
         },
+        "timing": {
+            "ingest_seconds": ingest_info["ingest_seconds"],
+            "retrieval_seconds": round(time.time() - ingest_info["retrieval_start"], 1),
+        },
+        "requests": {
+            "ingest": ingest_info["ingest_requests"],
+            "retrieval": {
+                k: v - ingest_info["requests_before_retrieval"][k] for k, v in request_counts().items()
+            },
+        },
+        "trace_files": ingest_info["trace_files"],
+        "final_graph": ingest_info["final_graph"],
         "retrieval": {
             "final_topk_edges": final_edges,
             "final_topk_nodes": final_nodes,
             "final_topk_episodes": final_episodes,
+            "communities": [community.name for community in results.communities],
             "candidate_trace": trace,
             "reconstructed_bfs_paths": paths,
         },
         "retrieved": final_edges,
+        "context": context,
+        "framework_log_after_ingest": take_log_records(),
     }
 
 
 def item_path(output, qid):
     return output.parent / "items" / f"{qid}.json"
+
+
+def trace_file(output, qid, kind):
+    return output.parent / "items" / f"{qid}.{kind}.jsonl"
 
 
 def item_completed(output, qid):
@@ -640,7 +1031,13 @@ async def main(args):
     if args.limit is not None:
         samples = samples[:args.limit]
 
+    if args.question_ids:
+        wanted = args.question_ids.split(",")
+        samples = [item for item in samples if item["question_id"] in wanted]
+
     output = Path(args.output)
+    stopped = False
+    setup_run_log(output.parent / "run.log")
     graphiti = create_graphiti()
 
     try:
@@ -654,10 +1051,16 @@ async def main(args):
                 continue
 
             print(f"[{i}/{len(samples)}] {qid}")
+            run_log.info("=== item %s (%d/%d)", qid, i, len(samples))
 
             try:
-                result = await run_item(graphiti, item, args)
+                result = await run_item(graphiti, item, args, output)
+            except DeadlineReached as e:
+                run_log.warning("item %s paused for the next job: %s", qid, e)
+                stopped = True
+                break
             except Exception as e:
+                run_log.exception("item %s failed", qid)
                 result = {
                     "question_id": qid,
                     "question_type": item.get("question_type"),
@@ -672,17 +1075,21 @@ async def main(args):
         await graphiti.close()
         build_jsonl(output, samples)
 
+    return stopped
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--input", default="samples/sample.json")
     parser.add_argument("--output", default="results/graphiti/results.jsonl")
-    parser.add_argument("--top-k", type=int, default=10)
-    parser.add_argument("--bfs-depth", type=int, default=2)
     parser.add_argument("--path-limit", type=int, default=50)
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        help="跳过已完成的题；未完成的题从 growth 记录的最后一步接着写")
+    parser.add_argument("--question-ids", help="只跑这些题，逗号分隔")
+    parser.add_argument("--deadline-epoch", type=float,
+                        help="到这个时间点前（按最慢 episode 的 1.2 倍估算）不再开始新 episode，以退出码 3 结束")
     parser.add_argument("--ingest", choices=["session", "turn"], default="session",
                         help="session: 整段会话一次写入（原做法）；turn: 每轮用户发言单独写入")
     parser.add_argument("--assistant-chars", type=int, default=300,
@@ -691,9 +1098,6 @@ if __name__ == "__main__":
                         help="turn 模式下作为上文的同会话前几轮，0 表示不带上文")
     parser.add_argument("--user-facts-only", action="store_true",
                         help="turn 模式下传 custom_extraction_instructions，只抽取用户事实")
-    parser.add_argument("--no-bfs", action="store_true",
-                        help="检索时去掉 BFS")
-    parser.add_argument("--reranker", choices=["reciprocal_rank_fusion", "cross_encoder"],
-                        default="reciprocal_rank_fusion")
 
-    asyncio.run(main(parser.parse_args()))
+    if asyncio.run(main(parser.parse_args())):
+        sys.exit(3)

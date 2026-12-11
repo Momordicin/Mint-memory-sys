@@ -38,6 +38,10 @@ vllm serve "${MODEL_PATH}" \
     --host 0.0.0.0 \
     --port "${PORT}" \
     --tensor-parallel-size "${TP}" \
-    --max-model-len ${MAX_LEN:-32768} \
+    --max-model-len ${MAX_LEN:-65536} \
     --gpu-memory-utilization 0.90 \
+    --default-chat-template-kwargs '{"enable_thinking": false}' \
+    --reasoning-parser qwen3 \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     2>&1 | tee "$LOG_DIR/vllm-$(hostname)-$(date +%Y%m%d-%H%M%S).log"

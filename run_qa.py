@@ -7,6 +7,8 @@ from pathlib import Path
 
 from openai import AsyncOpenAI
 
+from llm_backend import LLM_BACKEND, THINKING_BUDGET, WRITE_THINKING, make_http_client, write_params
+
 
 LLM_MODEL = os.getenv("LLM_MODEL", "Qwen/Qwen3.8-27B")
 LLM_API_BASE = os.getenv("LLM_API_BASE", "http://127.0.0.1:8000/v1")
@@ -16,7 +18,8 @@ JUDGE_MODEL = os.getenv("JUDGE_MODEL", LLM_MODEL)
 JUDGE_API_BASE = os.getenv("JUDGE_API_BASE", LLM_API_BASE)
 
 API_KEY = os.getenv("OPENAI_API_KEY", "EMPTY")
-DISABLE_THINKING = os.getenv("DISABLE_THINKING", "1") == "1"
+# 判分模型的思考强度；gpt-oss 无法关闭思考，空字符串表示不传
+JUDGE_REASONING_EFFORT = os.getenv("JUDGE_REASONING_EFFORT", "low")
 
 
 # 生成与判分 prompt 改编自 LongMemEval (src/evaluation/evaluate_qa.py)
@@ -88,53 +91,6 @@ def judge_prompt(item, response):
     )
 
 
-def langmem_context(result, top_k):
-    # LangMem 的 created_at/updated_at 是入库时的墙钟时间，没有意义；
-    # 对话日期已经由 LLM 写在 memory 内容里 (as of ...)
-    lines = []
-
-    for memory in result["retrieved"][:top_k]:
-        value = memory["value"]
-        content = value.get("content", value)
-
-        if isinstance(content, dict):
-            content = content.get("content", json.dumps(content, ensure_ascii=False))
-
-        lines.append(f"- {content}")
-
-    return "\n".join(lines)
-
-
-def graphiti_edges_context(result, top_k):
-    lines = []
-
-    for edge in result["retrieval"]["final_topk_edges"][:top_k]:
-        valid = edge["valid_at"] or "unknown"
-        invalid = edge["invalid_at"] or "present"
-        lines.append(f"- {edge['fact']} (valid: {valid} ~ {invalid})")
-
-    return "\n".join(lines)
-
-
-def graphiti_nodes_context(result, top_k):
-    edges = graphiti_edges_context(result, top_k)
-
-    nodes = "\n".join(
-        f"- {node['name']}: {node['raw'].get('summary', '')}"
-        for node in result["retrieval"]["final_topk_nodes"][:top_k]
-    )
-
-    return f"Facts:\n{edges}\n\nEntities:\n{nodes}"
-
-
-# (framework, mode) -> context builder
-CONTEXT_BUILDERS = {
-    ("langmem", "memories"): langmem_context,
-    ("graphiti", "edges"): graphiti_edges_context,
-    ("graphiti", "edges_nodes"): graphiti_nodes_context,
-}
-
-
 def truncate(text, max_chars):
     if max_chars is None or len(text) <= max_chars:
         return text
@@ -146,26 +102,27 @@ def strip_thinking(text):
     return re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
 
 
-async def chat(client, model, prompt, max_tokens):
-    extra_body = None
-
-    if DISABLE_THINKING:
-        extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
-
+async def chat(client, model, prompt, max_tokens, extra_body):
     response = await client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,
         max_tokens=max_tokens,
-        extra_body=extra_body,
+        extra_body=extra_body or None,
     )
 
-    return strip_thinking(response.choices[0].message.content)
+    choice = response.choices[0]
+    text = strip_thinking(choice.message.content)
+
+    if not text:
+        raise RuntimeError(f"{model} returned no answer text (finish_reason={choice.finish_reason})")
+
+    return text
 
 
 async def run_item(gen_client, judge_client, result, args):
-    builder = CONTEXT_BUILDERS[(args.framework, args.mode)]
-    context = truncate(builder(result, args.top_k), args.max_context_chars)
+    # 上下文由框架的官方格式在检索时生成（Graphiti: search_results_to_context_string；LangMem: 搜索工具的输出格式）
+    context = truncate(result["context"], args.max_context_chars)
 
     hypothesis = await chat(
         gen_client,
@@ -175,7 +132,8 @@ async def run_item(gen_client, judge_client, result, args):
             question_date=result["question_date"],
             question=result["question"],
         ),
-        args.max_answer_tokens,
+        args.max_answer_tokens or None,
+        None,
     )
 
     record = {
@@ -183,10 +141,11 @@ async def run_item(gen_client, judge_client, result, args):
         "question_type": result["question_type"],
         "is_abs": result["question_id"].endswith("_abs"),
         "framework": args.framework,
-        "mode": args.mode,
-        "top_k": args.top_k,
         "max_context_chars": args.max_context_chars,
         "llm_model": LLM_MODEL,
+        "llm_backend": LLM_BACKEND,
+        "write_thinking": WRITE_THINKING,
+        "thinking_budget": THINKING_BUDGET,
         "question": result["question"],
         "answer": result["answer"],
         "context_chars": len(context),
@@ -198,18 +157,69 @@ async def run_item(gen_client, judge_client, result, args):
     }
 
     if judge_client is not None:
-        verdict = await chat(
-            judge_client,
-            JUDGE_MODEL,
-            judge_prompt(result, hypothesis),
-            10,
-        )
-
-        record["judge_model"] = JUDGE_MODEL
-        record["judge_raw"] = verdict
-        record["correct"] = verdict.lower().startswith("yes")
+        await judge_record(judge_client, record, args)
 
     return record
+
+
+async def judge_record(judge_client, record, args):
+    verdict = await chat(
+        judge_client,
+        JUDGE_MODEL,
+        judge_prompt(record, record["hypothesis"]),
+        args.max_judge_tokens,
+        {"reasoning_effort": JUDGE_REASONING_EFFORT} if JUDGE_REASONING_EFFORT else None,
+    )
+
+    record.pop("judge_error", None)
+    record["judge_model"] = JUDGE_MODEL
+    record["judge_reasoning_effort"] = JUDGE_REASONING_EFFORT or None
+    record["judge_raw"] = verdict
+    record["correct"] = verdict.lower().startswith("yes")
+
+
+async def judge_existing(output, args):
+    with output.open(encoding="utf-8") as f:
+        records = [json.loads(line) for line in f if line.strip()]
+
+    judge_client = AsyncOpenAI(base_url=JUDGE_API_BASE, api_key=API_KEY)
+    semaphore = asyncio.Semaphore(args.concurrency)
+
+    async def worker(i, record):
+        if "error" in record or record.get("correct") is not None:
+            return
+
+        async with semaphore:
+            try:
+                await judge_record(judge_client, record, args)
+            except Exception as e:
+                record["judge_error"] = repr(e)
+
+        print(f"[{i}/{len(records)}] {record['question_id']} correct={record.get('correct')} judge_error={record.get('judge_error')}")
+
+    await asyncio.gather(*(worker(i, r) for i, r in enumerate(records, 1)))
+
+    tmp = output.with_suffix(".tmp")
+
+    with tmp.open("w", encoding="utf-8") as f:
+        for record in records:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    tmp.replace(output)
+
+
+def summarize(output):
+    with output.open(encoding="utf-8") as f:
+        records = [json.loads(line) for line in f if line.strip()]
+
+    ok = [r for r in records if "error" not in r]
+    print(f"\n{output}: {len(ok)} answered, {len(records) - len(ok)} errors")
+
+    scored = [r for r in ok if r.get("correct") is not None]
+
+    if scored:
+        acc = sum(r["correct"] for r in scored) / len(scored)
+        print(f"judge accuracy {acc:.3f} ({len(scored)} judged, {len(ok) - len(scored)} not judged)")
 
 
 def load_results(path):
@@ -233,12 +243,21 @@ def load_done(output):
 
 
 async def main(args):
+    output = Path(args.output or f"results/qa/{args.framework}.jsonl")
+
+    if args.judge_only:
+        if not output.exists():
+            raise SystemExit(f"--judge-only needs an existing answer file: {output}")
+
+        await judge_existing(output, args)
+        summarize(output)
+        return
+
     results = load_results(args.input or f"results/{args.framework}/results.jsonl")
 
     if args.limit is not None:
         results = results[:args.limit]
 
-    output = Path(args.output or f"results/qa/{args.framework}_{args.mode}_k{args.top_k}.jsonl")
     output.parent.mkdir(parents=True, exist_ok=True)
 
     done = load_done(output) if args.resume else set()
@@ -246,7 +265,8 @@ async def main(args):
     if not args.resume and output.exists():
         output.unlink()
 
-    gen_client = AsyncOpenAI(base_url=LLM_API_BASE, api_key=API_KEY)
+    # 答题与写入用同一套思考设置（write_params）；限制思考时 max_tokens 另加思考上限
+    gen_client = AsyncOpenAI(base_url=LLM_API_BASE, api_key=API_KEY, http_client=make_http_client(write_params()))
     judge_client = AsyncOpenAI(base_url=JUDGE_API_BASE, api_key=API_KEY) if args.judge else None
 
     semaphore = asyncio.Semaphore(args.concurrency)
@@ -266,7 +286,6 @@ async def main(args):
                 record = {
                     "question_id": qid,
                     "framework": args.framework,
-                    "mode": args.mode,
                     "error": repr(e),
                 }
 
@@ -278,40 +297,27 @@ async def main(args):
 
     await asyncio.gather(*(worker(i, r) for i, r in enumerate(results, 1)))
 
-    with output.open(encoding="utf-8") as f:
-        records = [json.loads(line) for line in f if line.strip()]
-
-    ok = [r for r in records if "error" not in r]
-    print(f"\n{output}: {len(ok)} answered, {len(records) - len(ok)} errors")
-
-    scored = [r for r in ok if r.get("correct") is not None]
-
-    if scored:
-        acc = sum(r["correct"] for r in scored) / len(scored)
-        print(f"judge accuracy {acc:.3f} ({len(scored)} judged)")
+    summarize(output)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--framework", choices=["langmem", "graphiti"], required=True)
-    parser.add_argument("--mode", default=None, help="langmem: memories; graphiti: edges | edges_nodes")
     parser.add_argument("--input")
     parser.add_argument("--output")
-    parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--max-context-chars", type=int, help="按字符截断上下文，用于等预算对比")
-    parser.add_argument("--max-answer-tokens", type=int, default=512)
+    parser.add_argument("--max-answer-tokens", type=int, default=512,
+                        help="0 表示不传 max_tokens，用服务端默认（在线服务思考内容可能计入 max_tokens）")
+    parser.add_argument("--max-judge-tokens", type=int, default=2048,
+                        help="判分的输出预算，需容纳判分模型的思考内容")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--judge", action="store_true", help="启用 LLM judge；默认只生成答案，留给人工标注")
+    parser.add_argument("--judge-only", action="store_true",
+                        help="不生成答案，只给 --output 里已有答案、尚未判分的记录补判分")
 
     args = parser.parse_args()
-
-    if args.mode is None:
-        args.mode = "memories" if args.framework == "langmem" else "edges"
-
-    if (args.framework, args.mode) not in CONTEXT_BUILDERS:
-        parser.error(f"unsupported mode {args.mode!r} for {args.framework}")
 
     asyncio.run(main(args))
